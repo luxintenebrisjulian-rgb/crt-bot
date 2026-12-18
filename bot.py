@@ -618,7 +618,7 @@ def main(mod="tara"):
         gonder("Fiyat kontrolü\n" + "\n".join(sat))
         return int(any("❌" in x for x in sat))
     if mod == "gecmis":
-        gonder(gecmis({ad: veri_al(ad) for ad in SEMBOLLER}))
+        s = gecmis({ad: veri_al(ad) for ad in SEMBOLLER}); print(s); gonder(s)
         return 0
     d = dict(gonderilen=[], islemler=[], hafta="", gun="")
     if os.path.exists(DURUM):
