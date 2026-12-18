@@ -1,4 +1,4 @@
-"""CRT sinyal botu: forex ve emtia paritelerini tarar, kurulum oluşunca Telegram'a grafikli mesaj atar.
+"""CRT sinyal botu: forex, emtia ve kripto paritelerini tarar, kurulum oluşunca Telegram'a grafikli mesaj atar.
 Sadece bilgi verir, hiçbir yerde işlem açmaz. Şifreler kodda değil, GitHub Secrets'ta durur."""
 import io, json, os, sys, time
 from bisect import bisect_left
@@ -22,6 +22,14 @@ SEMBOLLER = {
     "AUDCAD": ("AUDCAD", "AUDCAD=X", 0.0002),
     "EURGBP": ("EURGBP", "EURGBP=X", 0.0002),
 }
+# Kripto: OKX vadeli (perpetual) fiyatları. BTC ve ETH hep taranır, diğerleri yalnız kırılım varken.
+KRIPTO_SABIT = ["BTC", "ETH"]
+KRIPTO_ADAY = ["SOL", "XRP", "BNB", "DOGE", "ADA", "TRX", "LINK", "AVAX", "SUI", "LTC", "DOT", "BCH"]
+KIRILIM_GUN = 20             # günlük kapanış son 20 günün tepesini ya da dibini aşarsa kırılım
+KIRILIM_OMUR = 5             # kırılımdan sonra kaç gün taransın
+KRIPTO_MASRAF = 0.0011       # gidiş dönüş komisyon + spread
+for _k in KRIPTO_SABIT + KRIPTO_ADAY:
+    SEMBOLLER[_k + "USDT"] = (_k + "-USDT-SWAP", None, KRIPTO_MASRAF)
 # giriş grafiği (dk): (giriş adı, CRT mumu, CRT adı, bias mumu, en geç kaç dk sonra mesaj atılır)
 ZAMAN = {
     5:    ("5 dakika",  "1h", "1 saatlik", "D", 40),
@@ -60,15 +68,38 @@ class Mum:
 
 
 # ---------- zaman dilimleri ----------
-@lru_cache(None)
+SERI = 2         # CISD için en az kaç mumluk seri gerekir (geçmiş testi 1'i de dener)
+GUN = "forex"    # şu an işlenen paritenin gün düzeni
+
+
+def kripto(ad):
+    return SEMBOLLER[ad][1] is None
+
+
+def piyasa(ad):
+    global GUN
+    GUN = "kripto" if kripto(ad) else "forex"
+
+
 def yerel(t):
-    """Piyasa günü New York 17:00'de başlar; saati buna göre kaydırır."""
+    return _yerel(t, GUN)
+
+
+def kova(t, kod):
+    return _kova(t, kod, GUN)
+
+
+@lru_cache(None)
+def _yerel(t, gun):
+    """Forex günü New York 17:00'de, kripto günü UTC 00:00'da başlar; saati buna göre kaydırır."""
+    if gun == "kripto":
+        return t.astimezone(UTC).replace(tzinfo=None)
     return t.astimezone(NY).replace(tzinfo=None) + timedelta(hours=7)
 
 
 @lru_cache(None)
-def kova(t, kod):
-    y = yerel(t)
+def _kova(t, kod, gun):
+    y = _yerel(t, gun)
     g = y.date()
     if kod == "15": return g, y.hour, y.minute // 15
     if kod == "1h": return g, y.hour
@@ -119,15 +150,15 @@ def sinyaller(b, dk, masraf):
     bias = 0
     z = q = None
     for i, m in enumerate(b):
-        # CISD seviyesi: en az 2 mumluk son serinin ilk açılışı
+        # CISD seviyesi: en az SERI mumluk son serinin ilk açılışı
         if m.c < m.o:
             nD, nU = nD + 1, 0
             if nD == 1: lD = m.o
-            if nD == 2: rD = lD
+            if nD == SERI: rD = lD
         elif m.c > m.o:
             nU, nD = nU + 1, 0
             if nU == 1: lU = m.o
-            if nU == 2: rU = lU
+            if nU == SERI: rU = lU
         # bias: bir üst modelin yönü
         if i == 0 or kova(m.t, bias_k) != kova(b[i - 1].t, bias_k):
             if ch is not None:
@@ -292,7 +323,7 @@ def izle(tr, mumlar, masraf, taban):
 
 # ---------- görsel ----------
 def fy(p):
-    return f"{p:,.2f}" if p >= 1000 else f"{p:.3f}" if p >= 20 else f"{p:.5f}"
+    return f"{p:,.2f}" if p >= 1000 else f"{p:.3f}" if p >= 20 else f"{p:.5f}" if p >= .5 else f"{p:.6f}"
 
 
 def gorsel(b, s, ad, dk, sonuc=None):
@@ -439,7 +470,7 @@ def temiz(satir):
     out = []
     for t, o, h, l, c in satir:
         z = datetime.fromtimestamp(t, UTC)
-        if yerel(z).weekday() < 5:
+        if GUN == "kripto" or yerel(z).weekday() < 5:
             out.append(Mum(z, o, max(o, h, l, c), min(o, h, l, c), c))
     return out
 
@@ -486,8 +517,76 @@ def gecmis_mum(ad, taban):
     return m
 
 
-def veri_al(ad):
+def okx(yol, **p):
+    j = indir(f"https://www.okx.com/api/v5/market/{yol}", **p)
+    if j.get("code") != "0":
+        raise RuntimeError(f"OKX: {j.get('msg')}")
+    return [(int(x[0]) // 1000, *(float(v) for v in x[1:5])) for x in j["data"] if x[8] == "1"]   # yalnız kapanmış mum
+
+
+def okx_mum(ad, taban, gun):
+    """Önbellekteki mumlara eksik olanları ekler; ilk seferde `gun` günlük geçmişi indirir."""
+    kod, bar = SEMBOLLER[ad][0], {5: "5m", 60: "1H"}[taban]
+    yol, m = os.path.join(ONBELLEK, f"{ad}_{taban}.json"), {}
+    if os.path.exists(yol):
+        with open(yol) as f:
+            k = json.load(f)
+        if k.get("gun", 0) >= gun:
+            m = {x[0]: tuple(x) for x in k["mum"]}
+    sinir = time.time() - gun * 86400
+    hedef = max(m) if m else sinir
+    yeni = okx("candles", instId=kod, bar=bar, limit=300)
+    while yeni:
+        m.update((x[0], x) for x in yeni)
+        en = min(x[0] for x in yeni)
+        if en <= hedef:
+            break
+        time.sleep(.11)                      # OKX sınırı: 2 saniyede 20 istek
+        yeni = okx("history-candles", instId=kod, bar=bar, limit=300, after=en * 1000)
+    out = [m[t] for t in sorted(m) if t >= sinir]
+    os.makedirs(ONBELLEK, exist_ok=True)
+    with open(yol, "w") as f:
+        json.dump(dict(gun=gun, mum=out), f)
+    return out
+
+
+def kirilim(g):
+    """Günlük mumlarda son kırılım: 1 yukarı, -1 aşağı, 0 yok."""
+    for i in range(len(g) - 1, max(KIRILIM_GUN, len(g) - KIRILIM_OMUR) - 1, -1):
+        once = g[i - KIRILIM_GUN:i]
+        if g[i][4] > max(x[2] for x in once): return 1
+        if g[i][4] < min(x[3] for x in once): return -1
+    return 0
+
+
+def taranacaklar(simdi, acik):
+    """Hafta sonu forex kapalı. Aday kriptolardan yalnız kırılım yapanlar ve açık sinyali olanlar taranır.
+    Döner: {ad: yeni sinyal aranacak mı}"""
+    out = {}
+    if _yerel(simdi, "forex").weekday() < 5:
+        out = {ad: True for ad in SEMBOLLER if not kripto(ad)}
+    out.update({k + "USDT": True for k in KRIPTO_SABIT})
+    for k in KRIPTO_ADAY:
+        ad = k + "USDT"
+        try:
+            y = kirilim(sorted(okx("candles", instId=SEMBOLLER[ad][0], bar="1Dutc", limit=60)))
+        except (RuntimeError, KeyError, IndexError, ValueError) as e:
+            print(ad, "kırılım bakılamadı:", e); y = 0
+        if y:
+            print(ad, "kırılım", "yukarı" if y == 1 else "aşağı")
+        if y or ad in acik:
+            out[ad] = bool(y)
+    return out
+
+
+def veri_al(ad, gun5=40):
     """(5 dakikalık, saatlik) mumlar: canlı fiyat + geçmiş."""
+    piyasa(ad)
+    if kripto(ad):
+        try:
+            return temiz(okx_mum(ad, 5, gun5)), temiz(okx_mum(ad, 60, 730))
+        except (RuntimeError, KeyError, TypeError, IndexError, ValueError) as e:
+            raise RuntimeError(f"{ad}: {e}") from None
     try:
         out = []
         for taban, aralik in ((5, "5m"), (60, "1h")):
@@ -499,7 +598,8 @@ def veri_al(ad):
 
 
 # ---------- ana akış ----------
-def tara(d, ad, b5, b60, simdi, gonder=gonder):
+def tara(d, ad, b5, b60, simdi, gonder=gonder, ara=True):
+    piyasa(ad)
     masraf, harita = SEMBOLLER[ad][2], None
     for tr in d["islemler"]:
         if tr["ad"] != ad or tr["durum"] != "acik":
@@ -516,7 +616,7 @@ def tara(d, ad, b5, b60, simdi, gonder=gonder):
             ham, taban = (b5, 5) if tr["dk"] <= 15 else (b60, 60)
             png = kapanis_gorseli(ham, tr, taban)
             gonder(f"{bas}\n{ne}\nSonuç: {tr['R']:+.2f}R", png, yanit=tr["mesaj"])
-    for dk in ZAMAN:
+    for dk in ZAMAN if ara else ():
         ham, taban = (b5, 5) if dk <= 15 else (b60, 60)
         b = birlestir(ham, dk, taban)
         for s in sinyaller(b, dk, masraf)[-3:]:
@@ -558,7 +658,9 @@ def rapor(d):
 def gecmis(veri):
     """Aynı kuralları geçmişe uygular, key level'lı ve key level'sız işlemleri ayrı gösterir."""
     sat = ["🧪 Geçmiş testi (masraf düşülmüş, işlem başına ortalama)"]
-    har = {ad: Harita(v[1]) for ad, v in veri.items()}
+    har = {}
+    for ad, v in veri.items():
+        piyasa(ad); har[ad] = Harita(v[1])
     def yaz(R, ad):
         if not R:
             return f"{ad}: işlem yok"
@@ -569,6 +671,7 @@ def gecmis(veri):
     for dk in ZAMAN:
         var, yok = [], []
         for ad, (b5, b60) in veri.items():
+            piyasa(ad)
             ham, taban = (b5, 5) if dk <= 15 else (b60, 60)
             for s in sinyaller(birlestir(ham, dk, taban), dk, SEMBOLLER[ad][2]):
                 kap = bitis(ham, s["t"], dk, taban)
@@ -583,6 +686,7 @@ def gecmis(veri):
 
 def ornek():
     """Test mesajı için uydurma fiyatlar (gerçek piyasa değildir)."""
+    piyasa("XAUUSD")
     import random
     for tohum in range(400):
         r, p, b = random.Random(tohum), 3700.0, []
@@ -598,6 +702,7 @@ def ornek():
 
 
 def main(mod="tara"):
+    global SERI
     if mod == "kimlik":
         sohbet = {u["message"]["chat"]["id"] for u in api("getUpdates") if "message" in u}
         for c in sohbet:
@@ -615,10 +720,16 @@ def main(mod="tara"):
                 sat.append(f"✅ {ad}: {fy(x.c)} ({x.t.astimezone(TR):%d.%m %H:%M})")
             except Exception as e:
                 sat.append(f"❌ {e}")
+        kir = [ad for ad in taranacaklar(datetime.now(UTC), set()) if kripto(ad)]
+        sat.append("\nŞu an taranan kriptolar: " + ", ".join(kir))
         gonder("Fiyat kontrolü\n" + "\n".join(sat))
         return int(any("❌" in x for x in sat))
     if mod == "gecmis":
-        s = gecmis({ad: veri_al(ad) for ad in SEMBOLLER}); print(s); gonder(s)
+        for baslik, kr in (("FOREX VE EMTİA", False), ("KRİPTO", True)):
+            veri = {ad: veri_al(ad, 60) for ad in SEMBOLLER if kripto(ad) == kr}
+            for SERI in (2, 1):
+                s = f"{baslik}, CISD en az {SERI} mum\n" + gecmis(veri)
+                print(s); gonder(s)
         return 0
     d = dict(gonderilen=[], islemler=[], hafta="", gun="")
     if os.path.exists(DURUM):
@@ -626,9 +737,10 @@ def main(mod="tara"):
             d.update(json.load(f))
     simdi, hata = datetime.now(UTC), 0
     try:
-        for ad in SEMBOLLER:
+        liste = taranacaklar(simdi, {x["ad"] for x in d["islemler"] if x["durum"] == "acik"})
+        for ad, ara in liste.items():
             try:
-                tara(d, ad, *veri_al(ad), datetime.now(UTC))
+                tara(d, ad, *veri_al(ad), datetime.now(UTC), ara=ara)
             except Exception as e:
                 hata += 1; print(ad, e)
         yer = simdi.astimezone(TR)
@@ -640,7 +752,7 @@ def main(mod="tara"):
         with open(DURUM, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=1)
     print(f"Tarama bitti, hata: {hata}")
-    return int(hata == len(SEMBOLLER))
+    return int(hata == len(liste))
 
 
 if __name__ == "__main__":
